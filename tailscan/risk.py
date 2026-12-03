@@ -39,6 +39,7 @@ class Report:
     band: str           # "Established" | "Watch" | "High-risk"
     signals: tuple      # of Signal, in fixed order
     missing: tuple      # names of signals with no data
+    coverage: float = 1.0   # share of the six signals that had data
 
 
 def _band(score):
@@ -172,7 +173,12 @@ def assess(pool, now=None):
         earned += sig.points
         possible += sig.weight
     # Renormalize over the signals that had data, so a missing field is
-    # neutral rather than a silent zero.
-    score = round(100.0 * earned / possible, 1) if possible else 0.0
+    # neutral rather than a silent zero — then discount for thin coverage:
+    # a pool scored on two signals must not outrank one scored on six.
+    raw = 100.0 * earned / possible if possible else 0.0
+    coverage = len(signals) / 6.0
+    factor = 1.0 if len(signals) >= 4 else max(0.5, len(signals) / 4.0)
+    score = round(raw * factor, 1)
     return Report(score=score, band=_band(score),
-                  signals=tuple(signals), missing=tuple(missing))
+                  signals=tuple(signals), missing=tuple(missing),
+                  coverage=round(coverage, 2))

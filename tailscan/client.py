@@ -64,11 +64,16 @@ class Client:
             # the Pro API uses; the payload shapes are identical.
             url = PUBLIC_BASE + path.replace("/onchain/", "/", 1)
             headers = {"Accept": "application/json"}
+        # Reserve the next call slot under the lock, then sleep outside
+        # it — holding the lock through the sleep would serialize every
+        # concurrent request behind one call's pacing.
         with self._lock:
-            wait = self.min_interval - (time.time() - self._last_call)
-            if wait > 0:
-                time.sleep(wait)
-            self._last_call = time.time()
+            now = time.time()
+            slot = max(now, self._last_call + self.min_interval)
+            wait = slot - now
+            self._last_call = slot
+        if wait > 0:
+            time.sleep(wait)
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=20) as resp:
             payload = json.loads(resp.read())

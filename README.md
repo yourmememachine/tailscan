@@ -63,6 +63,19 @@ Data by CoinGecko API. Primary source for all pool, token and chart data:
   holder concentration (Analyst plan)
 - `GET /onchain/networks/solana/tokens/{token_address}/info` — token info
 
+## Why heuristics, and why deterministic
+
+A screener's score is a judgement, and judgements that cannot be audited
+get gamed or distrusted. TailScan's weights are constants in one file,
+identical for the dashboard, the API and the MCP server, and every score
+ships with the raw values that produced it — so anyone can recompute any
+score by hand, challenge any threshold, and get the same answer from
+every surface. A learned model could not offer that: it would hide its
+reasoning, drift with retraining, and disagree with itself across
+surfaces. Where the data is thin, the score says so (a coverage discount
+applies when fewer than four of the six signals have data) instead of
+hiding behind a confident number.
+
 ## Honesty notes
 
 Scores are heuristics from the constants in `tailscan/risk.py` — they are

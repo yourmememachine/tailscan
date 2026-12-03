@@ -92,6 +92,99 @@ class Calibration(unittest.TestCase):
                             for c in d["strongest"]))
 
 
+class CoverageDiscount(unittest.TestCase):
+    def test_sparse_record_is_discounted(self):
+        # only liquidity + age available, both perfect: raw would be 100
+        sparse = make_pool(reserve_usd=500_000.0, volume_h24=None,
+                           fdv_usd=None, market_cap_usd=None,
+                           buys_h24=None, sells_h24=None, change_h24=None)
+        r = assess(sparse, now=NOW)
+        self.assertEqual(len(r.signals), 2)
+        self.assertLessEqual(r.score, 50.0)
+        self.assertEqual(r.band, "Watch")
+
+    def test_full_record_undiscounted(self):
+        r = assess(make_pool(), now=NOW)
+        self.assertEqual(r.coverage, 1.0)
+
+
+class HttpSurface(unittest.TestCase):
+    """End-to-end handler tests with a stubbed upstream client."""
+
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        from http.server import ThreadingHTTPServer
+        import app
+
+        fixture = json.load(open(os.path.join(
+            FIX, "trending_pools_raw.json")))
+
+        class Stub:
+            source = "stub"
+
+            def trending_pools(self, page=1):
+                return fixture
+
+            def new_pools(self, page=1):
+                return fixture
+
+            def _get(self, path, kind):
+                return {"data": fixture["data"][0]}
+
+            def pool_ohlcv(self, addr):
+                raise RuntimeError("no chart in stub")
+
+            def top_holders(self, addr):
+                raise RuntimeError("no holders in stub")
+
+            def pool_trades(self, addr):
+                raise RuntimeError("no trades in stub")
+
+        cls._app = app
+        cls._real = app.CLIENT
+        app.CLIENT = Stub()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls._app.CLIENT = cls._real
+
+    def get(self, path):
+        import urllib.request, urllib.error
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_health_and_pools_ok(self):
+        status, body = self.get("/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        status, body = self.get("/api/pools?view=trending")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["pools"]), 20)
+        self.assertIn("slippage_hint", body["pools"][0])
+        self.assertIn("coverage", body["pools"][0])
+
+    def test_bad_view_400_and_unknown_404(self):
+        self.assertEqual(self.get("/api/pools?view=nope")[0], 400)
+        self.assertEqual(self.get("/nope")[0], 404)
+        self.assertEqual(self.get("/api/token")[0], 400)
+
+    def test_calibration_ok(self):
+        status, body = self.get("/api/calibration")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["strongest"]), 3)
+
+
 class McpSurface(unittest.TestCase):
     def test_tools_list_and_initialize(self):
         import mcp_server

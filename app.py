@@ -31,6 +31,20 @@ def _now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def slippage_hint(pool):
+    """Plain-language price-impact caution for the trade handoff."""
+    if pool.reserve_usd is None or pool.reserve_usd < 5_000:
+        return ("Very thin pool (under $5k reserve): any trade moves the "
+                "price hard — small size and a strict slippage cap.")
+    if pool.change_h1 is not None and abs(pool.change_h1) > 75:
+        return ("Extreme 1h volatility: spreads are likely wide — check "
+                "the live quote impact before signing anything.")
+    if pool.reserve_usd < 50_000:
+        return ("Thin pool: expect visible price impact on modest sizes — "
+                "check the live quote before confirming.")
+    return "Depth is workable for this tier; still confirm the live quote."
+
+
 def report_dict(pool, report):
     return {
         "pool": pool.address,
@@ -48,6 +62,8 @@ def report_dict(pool, report):
                       if pool.age_hours() is not None else None),
         "score": report.score,
         "band": report.band,
+        "coverage": report.coverage,
+        "slippage_hint": slippage_hint(pool),
         "signals": [
             {"name": s.name, "value": s.value, "points": s.points,
              "weight": s.weight, "note": s.note}
@@ -123,7 +139,8 @@ def token_detail(pool_address, token_address):
     detail = mcp_token_report(pool_address, token_address)
     result = {"report": detail["result"], "mcp_payload": detail,
               "source": CLIENT.source, "fetched_at": _now_iso(),
-              "ohlcv": None, "holders": None}
+              "ohlcv": None, "holders": None, "trades": None,
+              "concentration_warning": None}
     try:
         raw = CLIENT.pool_ohlcv(pool_address)
         attrs = ((raw.get("data") or {}).get("attributes") or {})
@@ -146,8 +163,30 @@ def token_detail(pool_address, token_address):
                             "tag": a.get("wallet_tag")})
             result["holders"] = {"top10_share_pct": round(total_share, 2),
                                  "top": top}
+            if total_share >= 50.0:
+                result["concentration_warning"] = (
+                    f"Top-10 holders control {total_share:.0f}% of supply — "
+                    "a small group can move or exit this market at once.")
         except Exception:
             result["holders"] = None
+    try:
+        raw = CLIENT.pool_trades(pool_address)
+        rows = raw.get("data") or []
+        vols = []
+        for row in rows:
+            a = row.get("attributes") or {}
+            v = a.get("volume_in_usd")
+            if v is not None:
+                vols.append(float(v))
+        if vols:
+            total = sum(vols)
+            result["trades"] = {
+                "sampled": len(vols),
+                "largest_trade_share_pct": (
+                    round(100.0 * max(vols) / total, 1) if total else None),
+            }
+    except Exception:
+        result["trades"] = None
     return result
 
 
@@ -182,6 +221,14 @@ class Handler(BaseHTTPRequestHandler):
                 rows, skipped = fetch_view(view)
                 self._json({"view": view, "pools": rows, "skipped": skipped,
                             "source": CLIENT.source, "fetched_at": _now_iso()})
+            elif u.path == "/api/mcp_screen":
+                view = q.get("view", ["trending"])[0]
+                rows, skipped = fetch_view(view)
+                self._json({"tool": "screen_pools",
+                            "arguments": {"view": view},
+                            "result": {"pools": rows, "skipped": skipped},
+                            "source": CLIENT.source,
+                            "fetched_at": _now_iso()})
             elif u.path == "/api/calibration":
                 from tailscan.calibration import case_studies
                 self._json(case_studies())
@@ -250,8 +297,10 @@ pre{background:#0b0e13;border:1px solid #232b3a;border-radius:8px;padding:10px;o
 <label>Min liquidity $<input id="minliq" type="number" value="0" step="5000" style="width:90px"></label>
 <label>Max |24h change| %<input id="maxchg" type="number" value="10000" step="50" style="width:80px"></label>
 <label>Band <select id="band"><option value="">All</option><option>Established</option><option>Watch</option><option>High-risk</option></select></label>
+<label><input type="checkbox" id="nopara"> Hide parabolic (&gt;+500% 24h)</label>
 <button id="apply">Apply filters</button>
 </div>
+<div id="pinned" class="meta"></div>
 <div id="status" class="meta"></div>
 <table><thead><tr><th>Pool</th><th>Price</th><th>Liquidity</th><th>Vol 24h</th><th>24h</th><th>Age</th><th>Score</th><th>Band</th><th>Trade</th></tr></thead>
 <tbody id="rows"></tbody></table>
@@ -270,13 +319,23 @@ async function load(view){
   POOLS=d.pools; render();
   document.getElementById('status').textContent=d.pools.length+' pools · source: '+d.source+' · fetched '+d.fetched_at+(d.skipped?' · '+d.skipped+' malformed records skipped':'');
 }
+let PINNED=new Set(JSON.parse(localStorage.getItem('tailscan_pinned')||'[]'));
+function savePins(){localStorage.setItem('tailscan_pinned',JSON.stringify([...PINNED]))}
+function renderPins(){
+  const names=POOLS.filter(p=>PINNED.has(p.pool));
+  document.getElementById('pinned').innerHTML=PINNED.size?('Pinned for comparison: '+[...PINNED].map(a=>{const p=POOLS.find(x=>x.pool===a);return p?esc(p.name)+' ('+p.score+', '+esc(p.band)+')':esc(a)}).join(' · ')):'';
+}
 function render(){
   const minliq=Number(document.getElementById('minliq').value)||0;
   const maxchg=Number(document.getElementById('maxchg').value)||1e9;
   const band=document.getElementById('band').value;
-  const rows=POOLS.filter(p=>(p.liquidity_usd||0)>=minliq && Math.abs(p.change_h24||0)<=maxchg && (!band||p.band===band));
-  document.getElementById('rows').innerHTML=rows.map((p,i)=>'<tr class="row" data-i="'+POOLS.indexOf(p)+'"><td>'+esc(p.name)+'</td><td>'+fmtP(p.price_usd)+'</td><td>'+fmt$(p.liquidity_usd)+'</td><td>'+fmt$(p.volume_h24)+'</td><td>'+(p.change_h24==null?'—':p.change_h24.toFixed(0)+'%')+'</td><td>'+(p.age_hours==null?'—':p.age_hours<48?p.age_hours.toFixed(1)+'h':(p.age_hours/24).toFixed(1)+'d')+'</td><td>'+p.score+'</td><td><span class="badge '+esc(p.band)+'">'+esc(p.band)+'</span></td><td>'+(p.links.jupiter?'<a href="'+esc(p.links.jupiter)+'" target="_blank" rel="noopener">Jupiter</a>':'')+'</td></tr>').join('');
+  const nopara=document.getElementById('nopara').checked;
+  const rows=POOLS.filter(p=>(p.liquidity_usd||0)>=minliq && Math.abs(p.change_h24||0)<=maxchg && (!band||p.band===band) && (!nopara||(p.change_h24||0)<=500));
+  if(!rows.length){document.getElementById('rows').innerHTML='<tr><td colspan="9" style="text-align:left">No pools match these filters. <button id="resetf">Reset filters</button></td></tr>';document.getElementById('resetf').onclick=()=>{document.getElementById('minliq').value=0;document.getElementById('maxchg').value=10000;document.getElementById('band').value='';document.getElementById('nopara').checked=false;render()};renderPins();return}
+  document.getElementById('rows').innerHTML=rows.map(p=>'<tr class="row" data-i="'+POOLS.indexOf(p)+'"><td><button class="pin" data-pool="'+esc(p.pool)+'" title="Pin for comparison">'+(PINNED.has(p.pool)?'★':'☆')+'</button> '+esc(p.name)+'</td><td>'+fmtP(p.price_usd)+'</td><td>'+fmt$(p.liquidity_usd)+'</td><td>'+fmt$(p.volume_h24)+'</td><td>'+(p.change_h24==null?'—':p.change_h24.toFixed(0)+'%')+'</td><td>'+(p.age_hours==null?'—':p.age_hours<48?p.age_hours.toFixed(1)+'h':(p.age_hours/24).toFixed(1)+'d')+'</td><td>'+p.score+'</td><td><span class="badge '+esc(p.band)+'">'+esc(p.band)+'</span></td><td>'+(p.links.jupiter?'<a href="'+esc(p.links.jupiter)+'" target="_blank" rel="noopener">Jupiter</a>':'')+'</td></tr>').join('');
   document.querySelectorAll('tr.row').forEach(tr=>tr.onclick=()=>showDetail(POOLS[Number(tr.dataset.i)]));
+  document.querySelectorAll('button.pin').forEach(b=>b.onclick=e=>{e.stopPropagation();const a=b.dataset.pool;PINNED.has(a)?PINNED.delete(a):PINNED.add(a);savePins();render()});
+  renderPins();
 }
 async function showDetail(p){
   const d=document.getElementById('detail'); d.style.display='block';
@@ -286,14 +345,20 @@ async function showDetail(p){
   const sig=t.report.signals.map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+esc(s.value)+'</td><td>'+s.points+'/'+s.weight+'</td><td>'+esc(s.note)+'</td></tr>').join('');
   let holders='';
   if(t.holders){holders='<p>Top-10 holders control '+t.holders.top10_share_pct+'% of supply.</p>'}
+  if(t.concentration_warning){holders+='<p class="err">'+esc(t.concentration_warning)+'</p>'}
+  let trades='';
+  if(t.trades){trades='<p class="meta">Recent trades sampled: '+t.trades.sampled+(t.trades.largest_trade_share_pct!=null?' · largest single trade is '+t.trades.largest_trade_share_pct+'% of sampled volume':'')+'</p>'}
   d.innerHTML='<h2>'+esc(p.name)+' — '+esc(p.band)+' ('+p.score+'/100)</h2>'
     +'<div id="chart" style="height:220px"></div>'
     +'<table class="sig"><thead><tr><th>Signal</th><th>Evidence</th><th>Points</th><th>Why</th></tr></thead><tbody>'+sig+'</tbody></table>'
-    +holders
+    +holders+trades
     +(t.report.missing.length?'<p class="meta">Not available for this pool: '+esc(t.report.missing.join(', '))+'</p>':'')
+    +'<p class="meta">Before trading: '+esc(p.slippage_hint||'')+'</p>'
     +'<p><a href="'+esc(p.links.jupiter||'#')+'" target="_blank" rel="noopener">Trade on Jupiter</a> · <a href="'+esc(p.links.solscan||'#')+'" target="_blank" rel="noopener">Inspect on Solscan</a></p>'
-    +'<h3>What an AI agent sees (MCP token_report)</h3><pre>'+esc(JSON.stringify(t.mcp_payload,null,2))+'</pre>'
+    +'<h3>What an AI agent sees (MCP) <button id="mcpT">token_report</button> <button id="mcpS">screen_pools</button></h3><pre id="mcpjson">'+esc(JSON.stringify(t.mcp_payload,null,2))+'</pre>'
     +'<div class="meta">Source: '+esc(t.source)+' · fetched '+esc(t.fetched_at)+'</div>';
+  document.getElementById('mcpT').onclick=()=>{document.getElementById('mcpjson').textContent=JSON.stringify(t.mcp_payload,null,2)};
+  document.getElementById('mcpS').onclick=async()=>{const r=await fetch('/api/mcp_screen?view=trending');const s=await r.json();document.getElementById('mcpjson').textContent=JSON.stringify(s,null,2)};
   if(t.ohlcv&&t.ohlcv.length){
     const chart=LightweightCharts.createChart(document.getElementById('chart'),{layout:{background:{color:'#10141c'},textColor:'#e6e9ee'},width:document.getElementById('chart').clientWidth,height:220});
     const s=chart.addCandlestickSeries();
