@@ -51,6 +51,18 @@ Deploy: any host that runs Python — set `COINGECKO_API_KEY` and `PORT`
 in the environment (a Render web service works out of the box:
 build command empty, start command `python3 app.py`).
 
+Try the MCP server in five seconds (stdio JSON-RPC, no install):
+
+```bash
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | python3 mcp_server.py
+```
+
+Rate behaviour: upstream calls are spaced at least 1.1s apart and cached
+in memory (30s for pool lists, 120s for charts/trades, 300s for token
+info/holders), so a burst of dashboard traffic costs a handful of API
+calls — under load, a token page may take a few seconds while its
+upstream calls queue behind the pacing.
+
 ## CoinGecko API endpoints used
 
 Data by CoinGecko API. Primary source for all pool, token and chart data:
@@ -74,7 +86,11 @@ every surface. A learned model could not offer that: it would hide its
 reasoning, drift with retraining, and disagree with itself across
 surfaces. Where the data is thin, the score says so (a coverage discount
 applies when fewer than four of the six signals have data) instead of
-hiding behind a confident number.
+hiding behind a confident number. The weights are static on purpose:
+regime-switching weights would make last week's score incomparable with
+today's and would hide a second, unaudited model inside the thresholds —
+the one place TailScan does adapt to a pool's youth is the age signal
+itself, which is visible in every report.
 
 ## Honesty notes
 

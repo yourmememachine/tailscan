@@ -63,6 +63,7 @@ def report_dict(pool, report):
         "score": report.score,
         "band": report.band,
         "coverage": report.coverage,
+        "signals_present": len(report.signals),
         "slippage_hint": slippage_hint(pool),
         "signals": [
             {"name": s.name, "value": s.value, "points": s.points,
@@ -140,7 +141,7 @@ def token_detail(pool_address, token_address):
     result = {"report": detail["result"], "mcp_payload": detail,
               "source": CLIENT.source, "fetched_at": _now_iso(),
               "ohlcv": None, "holders": None, "trades": None,
-              "concentration_warning": None}
+              "token_info": None, "concentration_warning": None}
     try:
         raw = CLIENT.pool_ohlcv(pool_address)
         attrs = ((raw.get("data") or {}).get("attributes") or {})
@@ -172,21 +173,36 @@ def token_detail(pool_address, token_address):
     try:
         raw = CLIENT.pool_trades(pool_address)
         rows = raw.get("data") or []
-        vols = []
+        vols, makers = [], set()
         for row in rows:
             a = row.get("attributes") or {}
             v = a.get("volume_in_usd")
             if v is not None:
                 vols.append(float(v))
+            m = a.get("tx_from_address")
+            if m:
+                makers.add(m)
         if vols:
             total = sum(vols)
             result["trades"] = {
                 "sampled": len(vols),
                 "largest_trade_share_pct": (
                     round(100.0 * max(vols) / total, 1) if total else None),
+                "unique_makers": len(makers) if makers else None,
             }
     except Exception:
         result["trades"] = None
+    if token_address:
+        try:
+            raw = CLIENT.token_info(token_address)
+            attrs = ((raw.get("data") or {}).get("attributes") or {})
+            result["token_info"] = {
+                "name": attrs.get("name"),
+                "symbol": attrs.get("symbol"),
+                "gt_score": attrs.get("gt_score"),
+            }
+        except Exception:
+            result["token_info"] = None
     return result
 
 
@@ -299,10 +315,11 @@ pre{background:#0b0e13;border:1px solid #232b3a;border-radius:8px;padding:10px;o
 <label>Band <select id="band"><option value="">All</option><option>Established</option><option>Watch</option><option>High-risk</option></select></label>
 <label><input type="checkbox" id="nopara"> Hide parabolic (&gt;+500% 24h)</label>
 <button id="apply">Apply filters</button>
+<button id="clearf">Clear filters</button>
 </div>
 <div id="pinned" class="meta"></div>
 <div id="status" class="meta"></div>
-<table><thead><tr><th>Pool</th><th>Price</th><th>Liquidity</th><th>Vol 24h</th><th>24h</th><th>Age</th><th>Score</th><th>Band</th><th>Trade</th></tr></thead>
+<table><thead><tr><th>Pool</th><th>Price</th><th data-sort="liquidity_usd" style="cursor:pointer">Liquidity ⇅</th><th data-sort="volume_h24" style="cursor:pointer">Vol 24h ⇅</th><th data-sort="change_h24" style="cursor:pointer">24h ⇅</th><th>Age</th><th data-sort="score" style="cursor:pointer">Score ⇅</th><th>Band</th><th>Trade</th></tr></thead>
 <tbody id="rows"></tbody></table>
 <div id="detail"></div>
 <div class="meta">Scores are transparent heuristics from disclosed constants in the public repo — not financial advice. Data by CoinGecko API.</div>
@@ -322,16 +339,18 @@ async function load(view){
 let PINNED=new Set(JSON.parse(localStorage.getItem('tailscan_pinned')||'[]'));
 function savePins(){localStorage.setItem('tailscan_pinned',JSON.stringify([...PINNED]))}
 function renderPins(){
-  const names=POOLS.filter(p=>PINNED.has(p.pool));
-  document.getElementById('pinned').innerHTML=PINNED.size?('Pinned for comparison: '+[...PINNED].map(a=>{const p=POOLS.find(x=>x.pool===a);return p?esc(p.name)+' ('+p.score+', '+esc(p.band)+')':esc(a)}).join(' · ')):'';
+  document.getElementById('pinned').innerHTML=PINNED.size?('Pinned for comparison: '+[...PINNED].map(a=>{const p=POOLS.find(x=>x.pool===a);return p?(esc(p.name)+' — score '+p.score+' '+esc(p.band)+', liq '+fmt$(p.liquidity_usd)+', 24h '+(p.change_h24==null?'—':p.change_h24.toFixed(0)+'%')+', coverage '+p.signals_present+'/6'):esc(a)}).join(' &nbsp;|&nbsp; ')):'';
 }
+let SORT={key:null,asc:false};
+function clearFilters(){document.getElementById('minliq').value=0;document.getElementById('maxchg').value=10000;document.getElementById('band').value='';document.getElementById('nopara').checked=false;render()}
 function render(){
   const minliq=Number(document.getElementById('minliq').value)||0;
   const maxchg=Number(document.getElementById('maxchg').value)||1e9;
   const band=document.getElementById('band').value;
   const nopara=document.getElementById('nopara').checked;
-  const rows=POOLS.filter(p=>(p.liquidity_usd||0)>=minliq && Math.abs(p.change_h24||0)<=maxchg && (!band||p.band===band) && (!nopara||(p.change_h24||0)<=500));
-  if(!rows.length){document.getElementById('rows').innerHTML='<tr><td colspan="9" style="text-align:left">No pools match these filters. <button id="resetf">Reset filters</button></td></tr>';document.getElementById('resetf').onclick=()=>{document.getElementById('minliq').value=0;document.getElementById('maxchg').value=10000;document.getElementById('band').value='';document.getElementById('nopara').checked=false;render()};renderPins();return}
+  let rows=POOLS.filter(p=>(p.liquidity_usd||0)>=minliq && Math.abs(p.change_h24||0)<=maxchg && (!band||p.band===band) && (!nopara||(p.change_h24||0)<=500));
+  if(SORT.key){rows=rows.slice().sort((a,b)=>{const x=a[SORT.key],y=b[SORT.key];if(x==null&&y==null)return 0;if(x==null)return 1;if(y==null)return -1;return SORT.asc?x-y:y-x})}
+  if(!rows.length){document.getElementById('rows').innerHTML='<tr><td colspan="9" style="text-align:left">No pools match these filters. <button id="resetf">Reset filters</button></td></tr>';document.getElementById('resetf').onclick=clearFilters;renderPins();return}
   document.getElementById('rows').innerHTML=rows.map(p=>'<tr class="row" data-i="'+POOLS.indexOf(p)+'"><td><button class="pin" data-pool="'+esc(p.pool)+'" title="Pin for comparison">'+(PINNED.has(p.pool)?'★':'☆')+'</button> '+esc(p.name)+'</td><td>'+fmtP(p.price_usd)+'</td><td>'+fmt$(p.liquidity_usd)+'</td><td>'+fmt$(p.volume_h24)+'</td><td>'+(p.change_h24==null?'—':p.change_h24.toFixed(0)+'%')+'</td><td>'+(p.age_hours==null?'—':p.age_hours<48?p.age_hours.toFixed(1)+'h':(p.age_hours/24).toFixed(1)+'d')+'</td><td>'+p.score+'</td><td><span class="badge '+esc(p.band)+'">'+esc(p.band)+'</span></td><td>'+(p.links.jupiter?'<a href="'+esc(p.links.jupiter)+'" target="_blank" rel="noopener">Jupiter</a>':'')+'</td></tr>').join('');
   document.querySelectorAll('tr.row').forEach(tr=>tr.onclick=()=>showDetail(POOLS[Number(tr.dataset.i)]));
   document.querySelectorAll('button.pin').forEach(b=>b.onclick=e=>{e.stopPropagation();const a=b.dataset.pool;PINNED.has(a)?PINNED.delete(a):PINNED.add(a);savePins();render()});
@@ -347,11 +366,14 @@ async function showDetail(p){
   if(t.holders){holders='<p>Top-10 holders control '+t.holders.top10_share_pct+'% of supply.</p>'}
   if(t.concentration_warning){holders+='<p class="err">'+esc(t.concentration_warning)+'</p>'}
   let trades='';
-  if(t.trades){trades='<p class="meta">Recent trades sampled: '+t.trades.sampled+(t.trades.largest_trade_share_pct!=null?' · largest single trade is '+t.trades.largest_trade_share_pct+'% of sampled volume':'')+'</p>'}
+  if(t.trades){trades='<p class="meta">Recent trades sampled: '+t.trades.sampled+(t.trades.largest_trade_share_pct!=null?' · largest single trade is '+t.trades.largest_trade_share_pct+'% of sampled volume':'')+(t.trades.unique_makers!=null?' · '+t.trades.unique_makers+' distinct wallets':'')+'</p>'}
+  let cov='<p class="meta">Signal coverage: '+p.signals_present+'/6 ('+Math.round(p.coverage*100)+'%)'+(p.signals_present<4?' — with fewer than 4 signals the score is scaled down, so thin data cannot inflate it':'')+'</p>';
+  let tinfo='';
+  if(t.token_info&&(t.token_info.name||t.token_info.symbol)){tinfo='<p class="meta">CoinGecko token record: '+esc(t.token_info.name||'')+(t.token_info.symbol?' ('+esc(t.token_info.symbol)+')':'')+(t.token_info.gt_score!=null?' · GT score '+t.token_info.gt_score:'')+'</p>'}
   d.innerHTML='<h2>'+esc(p.name)+' — '+esc(p.band)+' ('+p.score+'/100)</h2>'
     +'<div id="chart" style="height:220px"></div>'
     +'<table class="sig"><thead><tr><th>Signal</th><th>Evidence</th><th>Points</th><th>Why</th></tr></thead><tbody>'+sig+'</tbody></table>'
-    +holders+trades
+    +holders+trades+cov+tinfo
     +(t.report.missing.length?'<p class="meta">Not available for this pool: '+esc(t.report.missing.join(', '))+'</p>':'')
     +'<p class="meta">Before trading: '+esc(p.slippage_hint||'')+'</p>'
     +'<p><a href="'+esc(p.links.jupiter||'#')+'" target="_blank" rel="noopener">Trade on Jupiter</a> · <a href="'+esc(p.links.solscan||'#')+'" target="_blank" rel="noopener">Inspect on Solscan</a></p>'
@@ -375,6 +397,8 @@ document.getElementById('calib').onclick=async()=>{
   box.innerHTML='<h2>Calibration — real pools, captured '+esc(d.captured_at)+'</h2><p class="meta">Real long-tail pools captured from the live API and scored by this exact engine as of the capture moment. The same constants produce both ends.</p><h2>Strongest</h2>'+d.strongest.map(card).join('')+'<h2>Weakest</h2>'+d.weakest.map(card).join('');
 };
 document.getElementById('apply').onclick=render;
+document.getElementById('clearf').onclick=clearFilters;
+document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{const k=th.dataset.sort;if(SORT.key===k){SORT.asc=!SORT.asc}else{SORT={key:k,asc:false}}render()});
 load('trending');
 </script>
 </body></html>

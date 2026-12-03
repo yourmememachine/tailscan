@@ -185,6 +185,66 @@ class HttpSurface(unittest.TestCase):
         self.assertEqual(len(body["strongest"]), 3)
 
 
+class UpstreamFailure(unittest.TestCase):
+    def test_broken_upstream_is_502_json(self):
+        import threading, urllib.request, urllib.error
+        from http.server import ThreadingHTTPServer
+        import app
+
+        class Broken:
+            source = "stub"
+            def trending_pools(self, page=1):
+                raise RuntimeError("upstream down")
+            def new_pools(self, page=1):
+                raise RuntimeError("upstream down")
+
+        real = app.CLIENT
+        app.CLIENT = Broken()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/pools?view=trending",
+                    timeout=5)
+            self.assertEqual(ctx.exception.code, 502)
+            body = json.loads(ctx.exception.read())
+            self.assertIn("upstream", body["error"])
+        finally:
+            server.shutdown()
+            app.CLIENT = real
+
+
+class ClientCache(unittest.TestCase):
+    def test_second_call_within_ttl_hits_cache(self):
+        import tailscan.client as client_mod
+
+        calls = {"n": 0}
+
+        class Resp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b'{"data": []}'
+
+        def fake_urlopen(req, timeout=None):
+            calls["n"] += 1
+            return Resp()
+
+        real = client_mod.urllib.request.urlopen
+        client_mod.urllib.request.urlopen = fake_urlopen
+        try:
+            c = client_mod.Client(api_key="test", min_interval=0)
+            c._get("/onchain/networks/solana/trending_pools", "trending")
+            c._get("/onchain/networks/solana/trending_pools", "trending")
+            self.assertEqual(calls["n"], 1)
+        finally:
+            client_mod.urllib.request.urlopen = real
+
+
 class McpSurface(unittest.TestCase):
     def test_tools_list_and_initialize(self):
         import mcp_server
