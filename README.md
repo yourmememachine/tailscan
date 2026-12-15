@@ -22,6 +22,10 @@ Built for the Long Tail Hackathon (CoinGecko API × Superteam).
   fund the exit (15). Bands: **Established ≥ 70 · Watch 40–69 ·
   High-risk < 40**. A signal with no data is reported as unavailable and
   left out of the score — a thin record cannot masquerade as a clean one.
+  Every row and report also leads with a one-line **verdict** naming the
+  signals that drive the score ("High-risk — negligible liquidity — exit
+  may be impossible; under an hour old"), identical on the dashboard, the
+  JSON API and the MCP payload.
 - **Token page** — OHLCV chart, the full signal table, top-holder
   concentration when the API provides it, one-click handoffs to Jupiter
   (trade) and Solscan (inspect), and the live payload an AI agent receives

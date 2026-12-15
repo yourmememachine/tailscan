@@ -45,11 +45,34 @@ def slippage_hint(pool):
     return "Depth is workable for this tier; still confirm the live quote."
 
 
+def verdict_for(report):
+    """One plain-language line: the band, then the signals driving it.
+
+    The weakest signals (by share of their weight earned) lead, because
+    for a risk screener the drag is the story; a clean pool instead names
+    its strongest evidence. Deterministic — same report, same line, on
+    the dashboard, the API and the MCP payload alike.
+    """
+    if not report.signals:
+        return f"{report.band} — no signal data available for this pool"
+    ranked = sorted(report.signals,
+                    key=lambda s: (s.points / s.weight if s.weight else 1.0,
+                                   s.weight))
+    weak = [s for s in ranked if s.points < 0.6 * s.weight][:2]
+    if weak:
+        drivers = "; ".join(s.note for s in weak)
+        return f"{report.band} — {drivers}"
+    best = ranked[-1]
+    return f"{report.band} — no weak signal; strongest: {best.name.lower()} " \
+           f"({best.value})"
+
+
 def report_dict(pool, report):
     return {
         "pool": pool.address,
         "name": pool.name,
         "dex": pool.dex,
+        "verdict": verdict_for(report),
         "token": pool.base_token,
         "price_usd": pool.price_usd,
         "liquidity_usd": pool.reserve_usd,
@@ -318,6 +341,7 @@ pre{background:#0b0e13;border:1px solid #232b3a;border-radius:8px;padding:10px;o
 <button id="clearf">Clear filters</button>
 </div>
 <div id="pinned" class="meta"></div>
+<div id="summary" style="font-size:15px;margin-top:10px"></div>
 <div id="status" class="meta"></div>
 <table><thead><tr><th>Pool</th><th>Price</th><th data-sort="liquidity_usd" style="cursor:pointer">Liquidity ⇅</th><th data-sort="volume_h24" style="cursor:pointer">Vol 24h ⇅</th><th data-sort="change_h24" style="cursor:pointer">24h ⇅</th><th>Age</th><th data-sort="score" style="cursor:pointer">Score ⇅</th><th>Band</th><th>Trade</th></tr></thead>
 <tbody id="rows"></tbody></table>
@@ -330,10 +354,15 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const fmt$=v=>v==null?'—':'$'+Number(v).toLocaleString(undefined,{maximumFractionDigits:0});
 const fmtP=v=>v==null?'—':'$'+Number(v).toPrecision(3);
 async function load(view){
-  document.getElementById('status').textContent='Loading…';
+  document.getElementById('status').textContent='Loading live pools from CoinGecko… if the demo was idle, the first load can take up to a minute while the server wakes.';
   const r=await fetch('/api/pools?view='+view); const d=await r.json();
   if(d.error){document.getElementById('status').innerHTML='<span class="err">'+esc(d.error)+'</span>';return}
   POOLS=d.pools; render();
+  const counts={}; POOLS.forEach(p=>counts[p.band]=(counts[p.band]||0)+1);
+  const scores=POOLS.map(p=>p.score);
+  document.getElementById('summary').innerHTML=POOLS.length?('<strong>'+POOLS.length+' pools screened</strong> · '
+    +['Established','Watch','High-risk'].filter(b=>counts[b]).map(b=>counts[b]+' <span class="badge '+b+'">'+b+'</span>').join(' · ')
+    +' · scores run '+Math.min(...scores)+'–'+Math.max(...scores)+' of 100'):'';
   document.getElementById('status').textContent=d.pools.length+' pools · source: '+d.source+' · fetched '+d.fetched_at+(d.skipped?' · '+d.skipped+' malformed records skipped':'');
 }
 let PINNED=new Set(JSON.parse(localStorage.getItem('tailscan_pinned')||'[]'));
@@ -351,7 +380,7 @@ function render(){
   let rows=POOLS.filter(p=>(p.liquidity_usd||0)>=minliq && Math.abs(p.change_h24||0)<=maxchg && (!band||p.band===band) && (!nopara||(p.change_h24||0)<=500));
   if(SORT.key){rows=rows.slice().sort((a,b)=>{const x=a[SORT.key],y=b[SORT.key];if(x==null&&y==null)return 0;if(x==null)return 1;if(y==null)return -1;return SORT.asc?x-y:y-x})}
   if(!rows.length){document.getElementById('rows').innerHTML='<tr><td colspan="9" style="text-align:left">No pools match these filters. <button id="resetf">Reset filters</button></td></tr>';document.getElementById('resetf').onclick=clearFilters;renderPins();return}
-  document.getElementById('rows').innerHTML=rows.map(p=>'<tr class="row" data-i="'+POOLS.indexOf(p)+'"><td><button class="pin" data-pool="'+esc(p.pool)+'" title="Pin for comparison">'+(PINNED.has(p.pool)?'★':'☆')+'</button> '+esc(p.name)+'</td><td>'+fmtP(p.price_usd)+'</td><td>'+fmt$(p.liquidity_usd)+'</td><td>'+fmt$(p.volume_h24)+'</td><td>'+(p.change_h24==null?'—':p.change_h24.toFixed(0)+'%')+'</td><td>'+(p.age_hours==null?'—':p.age_hours<48?p.age_hours.toFixed(1)+'h':(p.age_hours/24).toFixed(1)+'d')+'</td><td>'+p.score+'</td><td><span class="badge '+esc(p.band)+'">'+esc(p.band)+'</span></td><td>'+(p.links.jupiter?'<a href="'+esc(p.links.jupiter)+'" target="_blank" rel="noopener">Jupiter</a>':'')+'</td></tr>').join('');
+  document.getElementById('rows').innerHTML=rows.map(p=>'<tr class="row" data-i="'+POOLS.indexOf(p)+'"><td><button class="pin" data-pool="'+esc(p.pool)+'" title="Pin for comparison">'+(PINNED.has(p.pool)?'★':'☆')+'</button> '+esc(p.name)+(p.verdict?'<div class="meta" style="margin:2px 0 0">'+esc(p.verdict)+'</div>':'')+'</td><td>'+fmtP(p.price_usd)+'</td><td>'+fmt$(p.liquidity_usd)+'</td><td>'+fmt$(p.volume_h24)+'</td><td>'+(p.change_h24==null?'—':p.change_h24.toFixed(0)+'%')+'</td><td>'+(p.age_hours==null?'—':p.age_hours<48?p.age_hours.toFixed(1)+'h':(p.age_hours/24).toFixed(1)+'d')+'</td><td>'+p.score+'</td><td><span class="badge '+esc(p.band)+'">'+esc(p.band)+'</span></td><td>'+(p.links.jupiter?'<a href="'+esc(p.links.jupiter)+'" target="_blank" rel="noopener">Jupiter</a>':'')+'</td></tr>').join('');
   document.querySelectorAll('tr.row').forEach(tr=>tr.onclick=()=>showDetail(POOLS[Number(tr.dataset.i)]));
   document.querySelectorAll('button.pin').forEach(b=>b.onclick=e=>{e.stopPropagation();const a=b.dataset.pool;PINNED.has(a)?PINNED.delete(a):PINNED.add(a);savePins();render()});
   renderPins();
@@ -371,6 +400,7 @@ async function showDetail(p){
   let tinfo='';
   if(t.token_info&&(t.token_info.name||t.token_info.symbol)){tinfo='<p class="meta">CoinGecko token record: '+esc(t.token_info.name||'')+(t.token_info.symbol?' ('+esc(t.token_info.symbol)+')':'')+(t.token_info.gt_score!=null?' · GT score '+t.token_info.gt_score:'')+'</p>'}
   d.innerHTML='<h2>'+esc(p.name)+' — '+esc(p.band)+' ('+p.score+'/100)</h2>'
+    +(p.verdict?'<p style="margin:4px 0 10px">'+esc(p.verdict)+'</p>':'')
     +'<div id="chart" style="height:220px"></div>'
     +'<table class="sig"><thead><tr><th>Signal</th><th>Evidence</th><th>Points</th><th>Why</th></tr></thead><tbody>'+sig+'</tbody></table>'
     +holders+trades+cov+tinfo

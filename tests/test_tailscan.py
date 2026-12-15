@@ -108,6 +108,31 @@ class CoverageDiscount(unittest.TestCase):
         self.assertEqual(r.coverage, 1.0)
 
 
+class Verdict(unittest.TestCase):
+    def test_healthy_pool_verdict_names_band(self):
+        import app
+        v = app.verdict_for(assess(make_pool(), now=NOW))
+        self.assertTrue(v.startswith("Established"), v)
+
+    def test_rug_verdict_leads_with_the_drag(self):
+        import app
+        rug = make_pool(reserve_usd=800.0, volume_h24=900_000.0,
+                        fdv_usd=50_000_000.0, market_cap_usd=400_000.0,
+                        created_at=NOW - timedelta(minutes=20),
+                        buys_h24=30, sells_h24=900, change_h24=2400.0)
+        v = app.verdict_for(assess(rug, now=NOW))
+        self.assertTrue(v.startswith("High-risk"), v)
+        self.assertIn("negligible liquidity", v)
+
+    def test_no_data_verdict_says_so(self):
+        import app
+        empty = make_pool(reserve_usd=None, volume_h24=None, fdv_usd=None,
+                          market_cap_usd=None, buys_h24=None, sells_h24=None,
+                          change_h24=None, created_at=None)
+        v = app.verdict_for(assess(empty, now=NOW))
+        self.assertIn("no signal data", v)
+
+
 class HttpSurface(unittest.TestCase):
     """End-to-end handler tests with a stubbed upstream client."""
 
@@ -173,6 +198,8 @@ class HttpSurface(unittest.TestCase):
         self.assertEqual(len(body["pools"]), 20)
         self.assertIn("slippage_hint", body["pools"][0])
         self.assertIn("coverage", body["pools"][0])
+        self.assertIn("verdict", body["pools"][0])
+        self.assertTrue(body["pools"][0]["verdict"])
 
     def test_bad_view_400_and_unknown_404(self):
         self.assertEqual(self.get("/api/pools?view=nope")[0], 400)
