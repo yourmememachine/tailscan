@@ -75,6 +75,8 @@ Data by CoinGecko API. Primary source for all pool, token and chart data:
 - `GET /onchain/networks/solana/new_pools` — New pools + Graduating views
 - `GET /onchain/networks/solana/pools/{pool_address}` — token report core
 - `GET /onchain/networks/solana/pools/{pool_address}/ohlcv/hour` — chart
+- `GET /onchain/networks/solana/pools/{pool_address}/trades` — recent
+  trades summary (sample size, largest trade share, distinct wallets)
 - `GET /onchain/networks/solana/tokens/{token_address}/top_holders` —
   holder concentration (Analyst plan)
 - `GET /onchain/networks/solana/tokens/{token_address}/info` — token info
